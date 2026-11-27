@@ -293,7 +293,7 @@ export class AdvicesRegistery {
       ],
     ]);
 
-    // for interruptsd
+    // for interrupts
     this.alreadyPaused = new Set<HookOnEventMoment>();
     this.eventInspect = new EventInspectHook<HookOnEventContent>();
     this.pauseVMHook = new PauseVMHook();
