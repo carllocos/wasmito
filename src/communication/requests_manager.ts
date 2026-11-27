@@ -13,9 +13,10 @@ export class CommandError extends Error {
 
 export class RequestsManager {
   private requests: Map<RequestID, APIRequest<any>>;
-
-  private _resolveBulk: ((value: void | PromiseLike<void>) => void) | undefined;
-  private _waitingForAcksBulk: Set<number> = new Set();
+  private _pendingBulks: Array<{
+    waiting: Set<number>;
+    resolve: () => void;
+  }> = [];
   private readonly onDataListener: (data: string) => Promise<void>;
   private listeningOn: Channel | undefined;
 
@@ -46,12 +47,11 @@ export class RequestsManager {
     await req.processRequestMessage(msg);
     if (req.isResolved()) {
       if (req.isSubscriptionClosed()) this.requests.delete(req.id);
-      if (this._waitingForAcksBulk.has(req.id)) {
-        this._waitingForAcksBulk.delete(req.id);
-      }
-      if (this._waitingForAcksBulk.size === 0) {
-        if (this._resolveBulk !== undefined) {
-          this._resolveBulk();
+      for (const bulk of [...this._pendingBulks]) {
+        bulk.waiting.delete(req.id);
+        if (bulk.waiting.size === 0) {
+          this._pendingBulks = this._pendingBulks.filter((b) => b !== bulk);
+          bulk.resolve();
         }
       }
     }
@@ -89,6 +89,7 @@ export class RequestsManager {
     _timeoutMs?: number,
   ): Promise<void> {
     let data = '';
+    const waiting = new Set<number>();
     for (let idx = start; idx < end && idx < requests.length; idx++) {
       const request = requests[idx];
       if (this.requests.has(request.id)) {
@@ -99,12 +100,13 @@ export class RequestsManager {
       }
 
       data += request.getData();
-      this._waitingForAcksBulk.add(request.id);
+      waiting.add(request.id);
       this.requests.set(request.id, request);
     }
 
-    const p = new Promise((resolve) => {
-      this._resolveBulk = resolve;
+    const p = new Promise<void>((resolve) => {
+      if (waiting.size === 0) resolve();
+      else this._pendingBulks.push({ waiting, resolve });
     });
 
     const successful = await connection.send(data);
