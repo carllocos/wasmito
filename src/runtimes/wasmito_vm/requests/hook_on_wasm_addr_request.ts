@@ -41,14 +41,14 @@ export class HookOnWasmAddrRequest extends APIRequest<RequestMessage> {
   readonly instruction = Instruction.HookOnWasmAddr;
   public readonly wasmAddr;
   private _hook: Hook | undefined;
-  private moment: HookOnWasmAddrMoment;
+  private _moment: HookOnWasmAddrMoment;
   protected isaddRequest: boolean; // true for add, false for remove;
   private subscriptionActive: boolean;
 
   constructor(wasmAddr: number, moment?: HookOnWasmAddrMoment) {
     super();
     this.wasmAddr = wasmAddr;
-    this.moment = moment ?? HookOnWasmAddrMoment.HookBefore;
+    this._moment = moment ?? HookOnWasmAddrMoment.HookBefore;
     this.isaddRequest = true;
     this.subscriptionActive = true;
   }
@@ -62,12 +62,12 @@ export class HookOnWasmAddrRequest extends APIRequest<RequestMessage> {
   }
 
   before(): HookOnWasmAddrRequest {
-    this.moment = HookOnWasmAddrMoment.HookBefore;
+    this._moment = HookOnWasmAddrMoment.HookBefore;
     return this;
   }
 
   after(): HookOnWasmAddrRequest {
-    this.moment = HookOnWasmAddrMoment.HookAfter;
+    this._moment = HookOnWasmAddrMoment.HookAfter;
     return this;
   }
 
@@ -101,7 +101,7 @@ export class HookOnWasmAddrRequest extends APIRequest<RequestMessage> {
       encodedHook = this._hook.serializeBinary();
       encodedAddOrRemoveOp = '01';
     }
-    return `${this.instruction}${this.serializeID()}${encodedAddr}${this.moment}${encodedAddOrRemoveOp}${encodedSchedule}${encodedHook}\n`;
+    return `${this.instruction}${this.serializeID()}${encodedAddr}${this._moment}${encodedAddOrRemoveOp}${encodedSchedule}${encodedHook}\n`;
   }
 
   override parse(_input: string): RequestMessage {
@@ -118,7 +118,11 @@ export class HookOnWasmAddrRequest extends APIRequest<RequestMessage> {
   async processSubscriptionData(
     msg: SubscribeResponse,
   ): Promise<SubscriptionParseOutcome> {
-    const content = parseSubContentMessage(this.moment, this.wasmAddr, msg.sub);
+    const content = parseSubContentMessage(
+      this._moment,
+      this.wasmAddr,
+      msg.sub,
+    );
     if (content === undefined) {
       return SubscriptionParseOutcome.Failed;
     }
