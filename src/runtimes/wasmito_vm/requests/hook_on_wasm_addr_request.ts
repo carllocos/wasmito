@@ -90,6 +90,10 @@ export class HookOnWasmAddrRequest extends APIRequest<RequestMessage> {
     }
   }
 
+  get hookMoment(): HookOnWasmAddrMoment {
+    return this._moment;
+  }
+
   override getData(): string {
     assert(this._hook !== undefined, 'hook was not assigned');
     const encodedAddr = encodeToHexLEB128(this.wasmAddr);
