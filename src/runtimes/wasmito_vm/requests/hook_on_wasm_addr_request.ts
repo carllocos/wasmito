@@ -151,8 +151,8 @@ export class HookOnWasmAddrRequest extends APIRequest<RequestMessage> {
 }
 
 export class RemoveHookOnWasmAddrRequest extends HookOnWasmAddrRequest {
-  constructor(wasmAddr: number) {
-    super(wasmAddr);
+  constructor(wasmAddr: number, moment?: HookOnWasmAddrMoment) {
+    super(wasmAddr, moment);
     this.isaddRequest = false;
   }
 
