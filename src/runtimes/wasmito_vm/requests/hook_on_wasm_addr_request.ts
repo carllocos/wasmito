@@ -95,12 +95,15 @@ export class HookOnWasmAddrRequest extends APIRequest<RequestMessage> {
   }
 
   override getData(): string {
-    assert(this._hook !== undefined, 'hook was not assigned');
+    assert(
+      !this.isaddRequest || this._hook !== undefined,
+      'hook was not assigned',
+    );
     const encodedAddr = encodeToHexLEB128(this.wasmAddr);
     let encodedSchedule = '';
     let encodedHook = '';
     let encodedAddOrRemoveOp = '00';
-    if (this.isaddRequest) {
+    if (this.isaddRequest && this._hook !== undefined) {
       encodedSchedule = this._hook.schedule.serializeBinary();
       encodedHook = this._hook.serializeBinary();
       encodedAddOrRemoveOp = '01';
