@@ -12,7 +12,6 @@ export class CommandError extends Error {
 }
 
 export class RequestsManager {
-  private connection?: Channel;
   private requests: Map<RequestID, APIRequest<any>>;
 
   private _resolveBulk: ((value: void | PromiseLike<void>) => void) | undefined;
@@ -26,7 +25,6 @@ export class RequestsManager {
   }
 
   private listenTo(connection: Channel): void {
-    this.connection = connection;
     if (this.listeningOn === connection) return;
     if (this.listeningOn !== undefined)
       this.listeningOn.removeOnData(this.onDataListener);
