@@ -342,27 +342,45 @@ export interface InterruptAdviceEntry {
 }
 
 type AdviceInterruptArray = InterruptAdviceEntry[];
+
+/*
+ * Keeps track of all the advices registered by an analysis and of the hooks
+ * that need to be installed on the VM for them.
+ *
+ * Registering an advice only updates the registry. The hooks are installed
+ * on the VM once the advice gets deployed (see `commitPending` and
+ * `syncSites`). Removing an advice updates the hooks installed on the VM
+ * such that the advices that remain keep working: a hook is only removed
+ * from the VM once no advice needs it anymore.
+ */
 export class AdvicesRegistery {
   // for Instructions
-  private _reqs: HookOnWasmAddrRequest[];
-  private readonly beforeNoStack = 'beforen';
-  private readonly beforeStack = 'befores';
-  private readonly afterNoStack = 'aftern';
-  private readonly afterStack = 'afters';
-  private readonly instrBeforeState: Map<number, number>;
-  private readonly instrAfterState: Map<number, number>;
-  private readonly instrAroundState: Map<number, number>;
-  private readonly instrPauseBefore: Set<number>;
-  private readonly instrPauseAfter: Set<number>;
-  private readonly instrPauseAround: Set<number>;
-  private readonly pauseHook: PauseVMHook; // TOFO make general
-  private readonly states: Map<string, InspectStateHook<HookOnAddrSubContent>>;
-  private readonly advicesBefore: AdviceMap = new Map();
-  private readonly advicesAfter: AdviceMap = new Map();
-  private readonly advicesAround: AdviceMap = new Map();
+  private readonly pauseHook: PauseVMHook;
+  private readonly inspectNoStack: InspectStateHook<HookOnAddrSubContent>;
+  private readonly inspectStack: InspectStateHook<HookOnAddrSubContent>;
+  private readonly sites: Map<string, HookSite> = new Map();
+  private readonly records: Map<AdviceID, AdviceRecord> = new Map();
+  private readonly groups: Map<GroupID, AdviceID[]> = new Map();
+  // request id of the inspect hook -> the deployment it belongs to
+  private readonly deploymentsByReq: Map<number, SiteDeployment> = new Map();
+  // sites whose hit is currently being handled. Changing the hooks of such
+  // a site is deferred until the hit got handled.
+  private readonly busySites: Set<string> = new Set();
+  private readonly deferredSites: Set<HookSite> = new Set();
+  // remove request -> the requests of the hooks it removes from the VM
+  private readonly retiredBy: Map<
+    HookOnWasmAddrRequest,
+    HookOnWasmAddrRequest[]
+  > = new Map();
+  // > 0 while a hit (of an instruction or an interrupt) is being handled
+  private hitDepth = 0;
+  private nextAdviceId: AdviceID = 1;
+  private nextGroupId: GroupID = 1;
+  private nextSeq = 1;
 
   // for interrupts
   private readonly _reqsEvents: HookOnEventRequest[];
+  private sentEventReqs = 0;
   private readonly advicesOnNewInterrupt: AdviceInterruptArray;
   private readonly advicesBeforeInterrupt: AdviceInterruptArray;
   private readonly advicesAfterInterrupt: AdviceInterruptArray;
@@ -374,36 +392,11 @@ export class AdvicesRegistery {
   readonly mutexInterrupts = new Mutex();
 
   constructor() {
-    this._reqs = [];
-    this.advicesBefore = new Map();
-    this.advicesAfter = new Map();
-    this.advicesAround = new Map();
-
-    this.instrBeforeState = new Map<number, number>();
-    this.instrAfterState = new Map<number, number>();
-    this.instrAroundState = new Map<number, number>();
-    this.instrPauseBefore = new Set<number>();
-    this.instrPauseAfter = new Set<number>();
-    this.instrPauseAround = new Set<number>();
     this.pauseHook = new PauseVMHook();
-    this.states = new Map([
-      [
-        this.beforeNoStack,
-        new InspectStateHook<HookOnAddrSubContent>().includePC(),
-      ],
-      [
-        this.beforeStack,
-        new InspectStateHook<HookOnAddrSubContent>().includePC().includeStack(),
-      ],
-      [
-        this.afterNoStack,
-        new InspectStateHook<HookOnAddrSubContent>().includePC(),
-      ],
-      [
-        this.afterStack,
-        new InspectStateHook<HookOnAddrSubContent>().includePC().includeStack(),
-      ],
-    ]);
+    this.inspectNoStack = new InspectStateHook<HookOnAddrSubContent>();
+    this.inspectNoStack.includePC();
+    this.inspectStack = new InspectStateHook<HookOnAddrSubContent>();
+    this.inspectStack.includePC().includeStack();
 
     // for interrupts
     this.alreadyPaused = new Set<HookOnEventMoment>();
