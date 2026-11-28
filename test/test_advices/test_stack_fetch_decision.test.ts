@@ -22,17 +22,20 @@ import { InspectStateHook } from '../../src/hooks/hook_inspect_state';
  * independently of any real VM.
  */
 function includesStack(registery: AdvicesRegistery, hookAddr: number): boolean {
-  const req = registery.instructionsRequest.find(
-    (r) => r.wasmAddr === hookAddr,
-  );
-  expect(req, `no request registered for hookAddr ${hookAddr}`).to.not.equal(
+  const { sites } = registery.commitPending();
+  const site = sites.find((s) => s.addr === hookAddr);
+  expect(site, `no advice registered for hookAddr ${hookAddr}`).to.not.equal(
     undefined,
   );
-  expect(
-    req!.hook,
-    `request for hookAddr ${hookAddr} has no hook`,
-  ).to.not.equal(undefined);
-  const hook = req!.hook as InspectStateHook<unknown>;
+  // the requests that install the hooks on the VM
+  const reqs = registery.planSync([site!]);
+  const inspect = reqs.find(
+    (r) => r.wasmAddr === hookAddr && r.hook !== undefined,
+  );
+  expect(inspect, `no inspect request for hookAddr ${hookAddr}`).to.not.equal(
+    undefined,
+  );
+  const hook = inspect!.hook as InspectStateHook<unknown>;
   return hook.doesInclude(InspectableState.stackState);
 }
 
