@@ -408,62 +408,43 @@ export class AdvicesRegistery {
     this.advicesAfterInterrupt = [];
   }
 
-  get instructionsRequest(): HookOnWasmAddrRequest[] {
-    return this._reqs;
+  /*
+   * Interrupt requests that still have to be sent to the VM. Calling this
+   * marks them as sent.
+   */
+  takePendingInterruptRequests(): HookOnEventRequest[] {
+    const reqs = this._reqsEvents.slice(this.sentEventReqs);
+    this.sentEventReqs = this._reqsEvents.length;
+    return reqs;
   }
 
   get interruptRequests(): HookOnEventRequest[] {
     return this._reqsEvents;
   }
 
-  getInstrStateMap(moment: HookOnWasmAddrMoment): Map<number, number> {
-    switch (moment) {
-      case HookOnWasmAddrMoment.HookBefore:
-        return this.instrBeforeState;
-      case HookOnWasmAddrMoment.HookAfter:
-        return this.instrAfterState;
-      case HookOnWasmAddrMoment.HookAround:
-        return this.instrAroundState;
-      default:
-        throw new Error(`no instruction Map`);
-    }
-  }
-
-  getPausedAddresses(moment: HookOnWasmAddrMoment): Set<number> {
-    switch (moment) {
-      case HookOnWasmAddrMoment.HookBefore:
-        return this.instrPauseBefore;
-      case HookOnWasmAddrMoment.HookAfter:
-        return this.instrPauseAfter;
-      case HookOnWasmAddrMoment.HookAround:
-        return this.instrPauseAround;
-      default:
-        throw new Error(`no instr paused set`);
-    }
-  }
-
-  getInspectState(
+  /*
+   * Whether the VM needs to report the stack when hooking for `target`.
+   * This is driven by the signature of the reported target, not by the
+   * instruction the hook is physically placed upon.
+   */
+  needsStack(
     moment: HookOnWasmAddrMoment,
-    cbArgs: number,
     target: WasmInstruction | WASMFunction,
-  ): InspectStateHook<HookOnAddrSubContent> {
-    let m: string = '';
+  ): boolean {
     const signature = signatureOf(target);
     switch (moment) {
       case HookOnWasmAddrMoment.HookBefore:
       case HookOnWasmAddrMoment.HookAround:
-        m = signature.nrArgs > 0 ? this.beforeStack : this.beforeNoStack;
-        break;
+        return signature.nrArgs > 0;
       case HookOnWasmAddrMoment.HookAfter:
-        m = signature.nrResults > 0 ? this.afterStack : this.afterNoStack;
-        break;
+        return signature.nrResults > 0;
       default:
         throw new Error(`unsupported hook moment ${moment}`);
     }
+  }
 
-    const h = this.states.get(m);
-    assert(h !== undefined, `fail to find InspectStateHook for ${m}`);
-    return h;
+  private inspectHook(stack: boolean): InspectStateHook<HookOnAddrSubContent> {
+    return stack ? this.inspectStack : this.inspectNoStack;
   }
 
   registerAdviceInstructionCallback(
@@ -471,10 +452,8 @@ export class AdvicesRegistery {
       sub: SubscriptionContent<HookOnAddrSubContent, WasmState>,
     ) => Promise<void>,
   ): void {
-    this.states.get(this.beforeNoStack)!.subscribe(cb);
-    this.states.get(this.beforeStack)!.subscribe(cb);
-    this.states.get(this.afterNoStack)!.subscribe(cb);
-    this.states.get(this.afterStack)!.subscribe(cb);
+    this.inspectNoStack.subscribe(cb);
+    this.inspectStack.subscribe(cb);
   }
 
   registerAdviceInterruptCallback(
@@ -485,7 +464,14 @@ export class AdvicesRegistery {
     this.eventInspect.subscribe(cb);
   }
 
+  /*
+   * The deployed interrupt advices registered for `moment`.
+   */
   getInterruptAdvices(moment: HookOnEventMoment): AdviceInterruptArray {
+    return this.interruptAdvices(moment).filter((a) => a.deployed);
+  }
+
+  private interruptAdvices(moment: HookOnEventMoment): AdviceInterruptArray {
     switch (moment) {
       case HookOnEventMoment.onNewEvent:
         return this.advicesOnNewInterrupt;
@@ -507,7 +493,7 @@ export class AdvicesRegistery {
     mutate: boolean,
     cb: AdviceInterrupt,
   ): number {
-    const ads = this.getInterruptAdvices(m);
+    const ads = this.interruptAdvices(m);
     const sizeBefore = ads.length;
     if (sizeBefore === 0) {
       const r = new HookOnEventRequest(m).addHook(this.eventInspect);
@@ -520,60 +506,57 @@ export class AdvicesRegistery {
       this.alreadyPaused.add(m);
     }
 
-    const sizeAfter = ads.push([cb, mutate]);
+    const sizeAfter = ads.push({ advice: cb, mutate, deployed: false });
     return sizeAfter - sizeBefore;
   }
 
+  /*
+   * Creates a new (empty) advice. Hook targets get added to it with
+   * `addInstructionsAdvice`.
+   */
+  newAdvice(internal: boolean = false): AdviceID {
+    const id = this.nextAdviceId++;
+    this.records.set(id, {
+      id,
+      entries: [],
+      sites: new Set(),
+      internal,
+      group: undefined,
+      removed: false,
+    });
+    return id;
+  }
+
+  /*
+   * Registers `cb` on each of the given hook targets. The advice becomes
+   * part of advice `adviceId` (a new advice is created when omitted).
+   * Returns the number of hook targets registered.
+   */
   addInstructionsAdvice(
     hm: HookOnWasmAddrMoment,
     instrs: InstructionHookTarget[],
     mutate: boolean,
     cb: (...args: any[]) => any,
     wasm: WasmModule,
-  ) {
+    adviceId?: AdviceID,
+  ): number {
+    const id = adviceId ?? this.newAdvice();
     if (instrs.length === 0) return 0;
 
-    const sm = this.getInstrStateMap(hm);
     let advicesRegistered = 0;
     for (const { hookAddr, reportAddr } of instrs) {
       if (hm === HookOnWasmAddrMoment.HookAround) {
         this.assertAroundKindConsistent(hookAddr, reportAddr, wasm);
       }
-      let stateIdx = sm.get(hookAddr);
-      let req: HookOnWasmAddrRequest | undefined;
-      if (stateIdx !== undefined) {
-        req = this._reqs[stateIdx];
-      } else {
-        req = new HookOnWasmAddrRequest(hookAddr, hm);
-        stateIdx = this._reqs.push(req) - 1;
-        sm.set(hookAddr, stateIdx);
-      }
-
       const reportTarget = resolveReportTarget(wasm, reportAddr);
-      const state = this.getInspectState(hm, cb.length, reportTarget);
-      if (
-        req.hook === undefined ||
-        state.doesInclude(InspectableState.stackState)
-      ) {
-        req.hook = state;
-      }
-
-      if (mutate) {
-        const pausedAddresses = this.getPausedAddresses(hm);
-        if (!pausedAddresses.has(hookAddr)) {
-          const pauseReq = new HookOnWasmAddrRequest(hookAddr, hm).addHook(
-            this.pauseHook,
-          );
-          this._reqs.push(pauseReq);
-          pausedAddresses.add(hookAddr);
-        }
-      }
       advicesRegistered += this.storeInstructionAdvice(
         hm,
         hookAddr,
         cb,
         mutate,
         reportAddr,
+        id,
+        this.needsStack(hm, reportTarget),
       );
     }
     return advicesRegistered;
@@ -585,68 +568,93 @@ export class AdvicesRegistery {
     cb: Advice<WasmInstruction>,
     mutable: boolean,
     reportAddr: number,
+    adviceId?: AdviceID,
+    needsStack: boolean = false,
   ): number {
-    let advices: AdviceMap | undefined;
-    switch (moment) {
-      case HookOnWasmAddrMoment.HookBefore: {
-        advices = this.advicesBefore;
-        break;
-      }
-      case HookOnWasmAddrMoment.HookAfter: {
-        advices = this.advicesAfter;
-        break;
-      }
-      case HookOnWasmAddrMoment.HookAround: {
-        advices = this.advicesAround;
-        break;
-      }
-      default:
-        throw new Error(`unsupported hook moment ${moment}`);
-    }
+    const id = adviceId ?? this.newAdvice();
+    const record = this.records.get(id);
+    assert(record !== undefined, `no advice with id ${id}`);
 
     const entry: AdviceEntry = {
       advice: cb,
       mutate: mutable,
       reportAddr: reportAddr,
+      adviceId: id,
+      needsStack,
+      deployed: false,
+      removed: false,
+      sinceSeq: Infinity, // no hook handles advice as it is not deployed
     };
-    const ads = advices.get(addr);
-    if (ads === undefined) {
-      advices.set(addr, [entry]);
-      return 1;
+    const site = this.getOrCreateSite(moment, addr);
+    record.entries.push(entry);
+    record.sites.add(site);
+
+    const ads = site.entries;
+    // internal advices (e.g. the one closing the analysis once `main`
+    // returns) always run after the advices of the user, also after the
+    // ones deployed later on
+    let limit = ads.length;
+    if (!record.internal) {
+      while (limit > 0 && this.isInternalEntry(ads[limit - 1])) limit--;
     }
-    const sizeBefore = ads.length;
     if (reportAddr !== addr) {
+      // advices reported for another target than the hooked instruction
+      // itself (e.g. a Loop or a WASMFunction) run first
       let insertIdx = 0;
-      while (insertIdx < ads.length && ads[insertIdx].reportAddr !== addr) {
+      while (insertIdx < limit && ads[insertIdx].reportAddr !== addr) {
         insertIdx++;
       }
       ads.splice(insertIdx, 0, entry);
     } else {
-      ads.push(entry);
+      ads.splice(limit, 0, entry);
     }
-    advices.set(addr, ads);
-    return ads.length - sizeBefore;
+    return 1;
   }
 
-  private advicesMap(moment: HookOnWasmAddrMoment): AdviceMap {
-    switch (moment) {
-      case HookOnWasmAddrMoment.HookBefore:
-        return this.advicesBefore;
-      case HookOnWasmAddrMoment.HookAfter:
-        return this.advicesAfter;
-      case HookOnWasmAddrMoment.HookAround:
-        return this.advicesAround;
-      default:
-        throw new Error('no moment advices');
+  private isInternalEntry(e: AdviceEntry): boolean {
+    return this.records.get(e.adviceId)?.internal ?? false;
+  }
+
+  private getOrCreateSite(
+    moment: HookOnWasmAddrMoment,
+    addr: number,
+  ): HookSite {
+    const key = siteKey(moment, addr);
+    let site = this.sites.get(key);
+    if (site === undefined) {
+      site = new HookSite(moment, addr);
+      this.sites.set(key, site);
     }
+    return site;
+  }
+
+  site(moment: HookOnWasmAddrMoment, addr: number): HookSite | undefined {
+    return this.sites.get(siteKey(moment, addr));
+  }
+
+  /*
+   * The deployment of a site whose inspect hook was registered with the
+   * request with id `reqId`.
+   */
+  deploymentOf(reqId: number): SiteDeployment | undefined {
+    return this.deploymentsByReq.get(reqId);
   }
 
   hasAdvices(moment: HookOnWasmAddrMoment, addr: number): boolean {
-    return (this.advicesMap(moment).get(addr)?.length ?? 0) > 0;
+    const nrOfEntries = this.site(moment, addr)?.activeEntries().length ?? 0;
+    return nrOfEntries > 0;
   }
 
   hasMutatingAdvices(moment: HookOnWasmAddrMoment, addr: number): boolean {
-    return (this.advicesMap(moment).get(addr) ?? []).some((a) => a.mutate);
+    const entries = this.site(moment, addr)?.activeEntries() ?? [];
+    return entries.some((a) => a.mutate);
+  }
+
+  /*
+   * Whether hooks for `moment` are currently installed on the VM for `addr`.
+   */
+  isInstalled(moment: HookOnWasmAddrMoment, addr: number): boolean {
+    return this.site(moment, addr)?.vm !== undefined;
   }
 
   /*
@@ -659,7 +667,9 @@ export class AdvicesRegistery {
     reportAddr: number,
     wasm: WasmModule,
   ): void {
-    const existing = this.advicesAround.get(hookAddr) ?? [];
+    const entries =
+      this.site(HookOnWasmAddrMoment.HookAround, hookAddr)?.entries ?? [];
+    const existing = entries.filter((e) => !e.removed);
     if (existing.length === 0) return;
     const isFunc = isFunctionReportAddr(reportAddr);
     if (existing.some((e) => isFunctionReportAddr(e.reportAddr) !== isFunc)) {
@@ -670,10 +680,15 @@ export class AdvicesRegistery {
     }
   }
 
+  /*
+   * All the registered advices (deployed or not) that are not removed on
+   * `addr` for `moment`.
+   */
   getAdvices(moment: HookOnWasmAddrMoment, addr: number): AdviceArray {
-    const advices = this.advicesMap(moment).get(addr);
+    const entries = this.site(moment, addr)?.entries ?? [];
+    const advices = entries.filter((e) => !e.removed);
     assertFatalHookError(
-      advices !== undefined && advices.length > 0,
+      advices.length > 0,
       `no ${moment} advices registed on addr ${addr}`,
     );
     return advices;
