@@ -121,13 +121,120 @@ export function isVMArgAdvice<I extends WasmInstruction>(
   return advice.length === 1;
 }
 
+/*
+ * Identifier of an advice registered via `before`, `after`, `around` (or
+ * their `Mut` variant). A single advice may hook several Wasm addresses
+ * (e.g. `before(WasmCode.GlobalGet, cb)` hooks every `global.get`).
+ */
+export type AdviceID = number;
+
+/*
+ * Identifier of the group of advices that got deployed by a single call to
+ * `deploy`.
+ */
+export type GroupID = number;
+
 export interface AdviceEntry {
   advice: Advice<WasmInstruction>;
   mutate: boolean;
   reportAddr: number;
+  // the advice this entry belongs to
+  adviceId: AdviceID;
+  // whether the VM needs to report the stack for this entry
+  needsStack: boolean;
+  // an entry only runs once it got deployed and as long as it is not removed
+  deployed: boolean;
+  removed: boolean;
+  // sequence number of the first site deployment that covers this entry.
+  // Hits reported by an older deployment of the site do not run the entry.
+  sinceSeq: number;
 }
 type AdviceArray = AdviceEntry[];
-type AdviceMap = Map<number, AdviceArray>;
+
+/*
+ * The configuration of the hooks installed on the VM for a single
+ * (moment, address) pair. The VM only allows removing all the hooks of an
+ * address at once for a given moment, so a site is always (re)installed or
+ * removed as a whole.
+ */
+export interface SiteConfig {
+  stack: boolean;
+  pause: boolean;
+}
+
+export interface SiteDeployment extends SiteConfig {
+  readonly seq: number;
+  readonly requests: HookOnWasmAddrRequest[];
+}
+
+/*
+ * All the advices registered on a single Wasm address for a given moment.
+ */
+export class HookSite {
+  entries: AdviceArray = [];
+  // what is currently installed on the VM for this site (if anything)
+  vm: SiteDeployment | undefined = undefined;
+  readonly moment: HookOnWasmAddrMoment;
+  readonly addr: number;
+
+  constructor(moment: HookOnWasmAddrMoment, addr: number) {
+    this.moment = moment;
+    this.addr = addr;
+  }
+
+  get key(): string {
+    return siteKey(this.moment, this.addr);
+  }
+
+  /*
+   * Entries that should run upon a hit reported by deployment `seq`.
+   */
+  activeEntries(seq?: number): AdviceArray {
+    return this.entries.filter(
+      (e) =>
+        e.deployed && !e.removed && (seq === undefined || e.sinceSeq <= seq),
+    );
+  }
+
+  /*
+   * The configuration the VM should have for the given entries, undefined
+   * when no hook is needed at all.
+   */
+  static configFor(entries: AdviceArray): SiteConfig | undefined {
+    if (entries.length === 0) return undefined;
+    return {
+      stack: entries.some((e) => e.needsStack),
+      pause: entries.some((e) => e.mutate),
+    };
+  }
+
+  get desiredConfig(): SiteConfig | undefined {
+    return HookSite.configFor(this.activeEntries());
+  }
+}
+
+function siteKey(moment: HookOnWasmAddrMoment, addr: number): string {
+  return `${moment}:${addr}`;
+}
+
+function sameConfig(
+  a: SiteConfig | undefined,
+  b: SiteConfig | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.stack === b.stack && a.pause === b.pause;
+}
+
+interface AdviceRecord {
+  readonly id: AdviceID;
+  readonly entries: AdviceArray;
+  readonly sites: Set<HookSite>;
+  // internal advices (e.g. the one detecting the end of the analysis) are
+  // never part of a group and cannot be removed by the user
+  readonly internal: boolean;
+  group: GroupID | undefined;
+  removed: boolean;
+}
 
 export interface InstructionHookTarget {
   hookAddr: number;
@@ -228,8 +335,13 @@ export type AdviceInterrupt =
   | AdviceBeforeHandlingInterruptMut
   | AdviceAfterHandlingInterrupt;
 
-type AdviceInterruptArray = Array<[AdviceInterrupt, boolean]>;
+export interface InterruptAdviceEntry {
+  advice: AdviceInterrupt;
+  mutate: boolean;
+  deployed: boolean;
+}
 
+type AdviceInterruptArray = InterruptAdviceEntry[];
 export class AdvicesRegistery {
   // for Instructions
   private _reqs: HookOnWasmAddrRequest[];
