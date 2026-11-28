@@ -25,7 +25,10 @@ import {
 } from '../../runtimes/wasmito_vm/requests/hook_on_wasm_addr_request';
 import {
   AdviceEntry,
+  AdviceID,
   AdvicesRegistery,
+  HookSite,
+  SiteDeployment,
   encodeFunctionReportAddr,
   InstructionHookTarget,
   isNoArgAdvice,
@@ -192,7 +195,8 @@ export function instruction<I extends WasmInstruction>(
     | (() => void)
     | (() => Promise<void>),
   mutate: false,
-): number;
+  internal?: boolean,
+): AdviceID;
 export function instruction<I extends WasmInstruction>(
   advices: AdvicesRegistery,
   moment: 'before',
@@ -219,7 +223,8 @@ export function instruction<I extends WasmInstruction>(
     | ((instr: I, args: WritableWasmValue[]) => WritableWasmValue[])
     | ((instr: I, args: WritableWasmValue[]) => Promise<WritableWasmValue[]>),
   mutate: true,
-): number;
+  internal?: boolean,
+): AdviceID;
 export function instruction<I extends WasmInstruction>(
   advices: AdvicesRegistery,
   moment: 'after',
@@ -250,7 +255,8 @@ export function instruction<I extends WasmInstruction>(
     | (() => void)
     | (() => Promise<void>),
   mutate: false,
-): number;
+  internal?: boolean,
+): AdviceID;
 export function instruction<I extends WasmInstruction>(
   advices: AdvicesRegistery,
   moment: 'after',
@@ -283,7 +289,8 @@ export function instruction<I extends WasmInstruction>(
         result: WritableWasmValue | undefined,
       ) => Promise<WritableWasmValue | undefined>),
   mutate: true,
-): number;
+  internal?: boolean,
+): AdviceID;
 export function instruction<I extends WasmInstruction>(
   advices: AdvicesRegistery,
   moment: 'around',
@@ -298,7 +305,8 @@ export function instruction<I extends WasmInstruction>(
   maxTimeoutMs: number,
   cb: (...args: any[]) => any,
   mutate: true,
-): number;
+  internal?: boolean,
+): AdviceID;
 export function instruction<I extends WasmInstruction>(
   advices: AdvicesRegistery,
   moment: InstrMoment,
@@ -367,10 +375,13 @@ export function instruction<I extends WasmInstruction>(
     | (() => void)
     | (() => Promise<void>),
   mutate: boolean,
-): number {
+  internal: boolean = false,
+): AdviceID {
   const instrs = getInstructions(wasm, instr, moment);
   const hm = instrMomentToHookMoment(moment);
-  return advices.addInstructionsAdvice(hm, instrs, mutate, cb, wasm);
+  const id = advices.newAdvice(internal);
+  advices.addInstructionsAdvice(hm, instrs, mutate, cb, wasm, id);
+  return id;
 }
 
 function instrMomentToHookMoment(m: InstrMoment): HookOnWasmAddrMoment {
@@ -470,92 +481,111 @@ export function runAdvicesInstruction(
   sub: SubscriptionContent<HookOnAddrSubContent, WasmState>,
 ) => Promise<void> {
   return async (sub: SubscriptionContent<HookOnAddrSubContent, WasmState>) => {
-    return advicesContainer.mutexInstructions.runExclusive(async () => {
-      const metadata = sub.metadata;
-      assert(isHookOnAddrSubContent(metadata), `no valid subscribe msg`);
-      const i = mod.getInstruction(metadata.addr);
-      assertFatalHookError(
-        i !== undefined,
-        `No instruction found for address ${metadata.addr}`,
+    const metadata = sub.metadata;
+    assert(isHookOnAddrSubContent(metadata), `no valid subscribe msg`);
+    // The deployment that reported the hit tells whether the VM paused.
+    // This holds even if the advices got removed (or the site got
+    // reinstalled) by the time the hit gets handled.
+    const deployment = advicesContainer.deploymentOf(sub.msg.id);
+    // A `before` hit is directly followed by the `around` hit of the same
+    // address (if the VM has an around hook there). Check upon reception,
+    // the around hook may get removed before the hit gets handled.
+    const aroundPending =
+      metadata.moment === HookOnWasmAddrMoment.HookBefore &&
+      advicesContainer.isInstalled(
+        HookOnWasmAddrMoment.HookAround,
+        metadata.addr,
       );
-
-      const moment = metadata.moment;
-      const advices = advicesContainer.getAdvices(moment, metadata.addr);
-      const wasmState = sub.sub;
-      if (moment === HookOnWasmAddrMoment.HookAround) {
-        await runAroundAdvices(
-          advicesContainer,
-          advices,
-          metadata.addr,
-          wasmState,
-          vm,
-          maxTimeoutMs,
-          mod,
-          onAdviceFailure,
+    return advicesContainer.mutexInstructions.runExclusive(() =>
+      advicesContainer.handleHit(async () => {
+        const i = mod.getInstruction(metadata.addr);
+        assertFatalHookError(
+          i !== undefined,
+          `No instruction found for address ${metadata.addr}`,
         );
-        return;
-      }
-      const firstReportTarget = resolveReportTarget(mod, advices[0].reportAddr);
-      const stackArgs = copyArgsFromStack(
-        firstReportTarget,
-        wasmState.stack ?? [],
-        moment,
-      );
-      let mutated = false;
-      let argsCB: AdviceArgsCB;
-      for (let adviceIdx = 0; adviceIdx < advices.length; adviceIdx++) {
-        if (vm.isClosed()) break;
 
-        const { advice, mutate, reportAddr } = advices[adviceIdx];
-        mutated = mutate || mutated;
-        argsCB = prepareArgsCB(stackArgs, argsCB, mutate);
-        let newArgs;
-        try {
-          if (isNoArgAdvice(advice)) {
-            await advice();
-          } else if (isVMArgAdvice(advice)) {
-            await advice(vm);
-          } else {
-            const reportTarget = resolveReportTarget(mod, reportAddr);
-            newArgs = await advice(reportTarget as any, argsCB as any, vm);
-          }
-        } catch (e) {
-          onAdviceFailure(e);
+        const moment = metadata.moment;
+        const site = advicesContainer.site(moment, metadata.addr);
+        const advices = site?.activeEntries(deployment?.seq) ?? [];
+        const paused = deployment?.pause ?? advices.some((a) => a.mutate);
+        const wasmState = sub.sub;
+        if (moment === HookOnWasmAddrMoment.HookAround) {
+          await runAroundAdvices(
+            advicesContainer,
+            site,
+            deployment,
+            advices,
+            metadata.addr,
+            wasmState,
+            vm,
+            maxTimeoutMs,
+            mod,
+            onAdviceFailure,
+          );
           return;
         }
-        // assertArgsValidity(stackArgs, newArgs, mutate);
-        if (mutate) argsCB = newArgs as any;
-      }
-      if (mutated && !vm.isClosed()) {
-        if (argsCB !== undefined) {
+
+        let mutated = false;
+        let argsCB: AdviceArgsCB;
+        if (advices.length > 0) {
+          const firstReportTarget = resolveReportTarget(
+            mod,
+            advices[0].reportAddr,
+          );
+          const stackArgs = copyArgsFromStack(
+            firstReportTarget,
+            wasmState.stack ?? [],
+            moment,
+          );
+          for (const entry of advices) {
+            if (vm.isClosed()) break;
+            // an advice that ran earlier may have removed this one
+            if (entry.removed) continue;
+
+            const { advice, mutate, reportAddr } = entry;
+            mutated = mutate || mutated;
+            argsCB = prepareArgsCB(stackArgs, argsCB, mutate);
+            let newArgs;
+            try {
+              if (isNoArgAdvice(advice)) {
+                await advice();
+              } else if (isVMArgAdvice(advice)) {
+                await advice(vm);
+              } else {
+                const reportTarget = resolveReportTarget(mod, reportAddr);
+                newArgs = await advice(reportTarget as any, argsCB as any, vm);
+              }
+            } catch (e) {
+              onAdviceFailure(e);
+              return;
+            }
+            if (mutate) argsCB = newArgs as any;
+          }
+        }
+        if (vm.isClosed()) return;
+        if (mutated && argsCB !== undefined) {
           let as: ReadOnlyWasmValue[] | WritableWasmValue[];
           if (argsCB instanceof Array) {
             as = argsCB;
-          } else if (argsCB instanceof ReadOnlyWasmValue) {
-            as = [argsCB];
           } else {
-            as = [argsCB];
+            as = [argsCB as any];
           }
           const success = await updateArgsStack(as, vm);
           assert(success, 'failed to update the stack with new values');
         }
-        const aroundPending =
-          moment === HookOnWasmAddrMoment.HookBefore &&
-          advicesContainer.hasAdvices(
-            HookOnWasmAddrMoment.HookAround,
-            metadata.addr,
-          );
-        if (!aroundPending) {
+        if (paused && !aroundPending) {
           logger.debug('Resume execution on VM');
           await vm.run(maxTimeoutMs);
         }
-      }
-    });
+      }),
+    );
   };
 }
 
 async function runAroundAdvices(
   advicesContainer: AdvicesRegistery,
+  site: HookSite | undefined,
+  deployment: SiteDeployment | undefined,
   advices: AdviceEntry[],
   hookAddr: number,
   wasmState: WasmState,
@@ -564,6 +594,61 @@ async function runAroundAdvices(
   mod: WasmModule,
   onAdviceFailure: (reason?: any) => void,
 ): Promise<void> {
+  // The around hook may have been removed from the VM after this hit was
+  // reported. In that case the VM cannot replace the instruction anymore:
+  // resuming simply executes the original instruction.
+  if (site === undefined || site.vm === undefined || advices.length === 0) {
+    if (deployment?.pause ?? true) {
+      logger.debug('Resume execution on VM (around removed)');
+      await vm.run(maxTimeoutMs);
+    }
+    return;
+  }
+
+  // removing the around hook from the VM before the result is handed over
+  // would make the VM reject the result. Defer such changes.
+  advicesContainer.occupySite(site);
+  try {
+    const completed = await replaceWithAround(
+      advicesContainer,
+      advices,
+      hookAddr,
+      wasmState,
+      vm,
+      maxTimeoutMs,
+      mod,
+    );
+    if (!completed) return;
+  } catch (e) {
+    onAdviceFailure(e);
+    return;
+  } finally {
+    if (!vm.isClosed()) {
+      try {
+        await advicesContainer.releaseSite(site, vm);
+      } catch (e) {
+        onAdviceFailure(e);
+      }
+    }
+  }
+  if (vm.isClosed()) return;
+  logger.debug('Resume execution on VM after around');
+  await vm.run(maxTimeoutMs);
+}
+
+/*
+ * Runs the around `advices` and hands over the result to the VM. Returns
+ * false when the VM got closed meanwhile.
+ */
+async function replaceWithAround(
+  advicesContainer: AdvicesRegistery,
+  advices: AdviceEntry[],
+  hookAddr: number,
+  wasmState: WasmState,
+  vm: WasmitoBackendVM,
+  maxTimeoutMs: number,
+  mod: WasmModule,
+): Promise<boolean> {
   const target = resolveReportTarget(mod, advices[0].reportAddr);
   const signature = signatureOf(target);
   let stack = wasmState.stack ?? [];
@@ -587,47 +672,49 @@ async function runAroundAdvices(
   const args = stackToAdviceArgs(stackArgs, true) as WritableWasmValue[];
 
   let result: ReadOnlyWasmValue | WritableWasmValue | undefined;
-  try {
-    for (const { advice, reportAddr } of advices) {
-      if (vm.isClosed()) return;
-      let r: unknown;
-      if (isNoArgAdvice(advice)) {
-        r = await advice();
-      } else if (isVMArgAdvice(advice)) {
-        r = await advice(vm);
-      } else {
-        const reportTarget = resolveReportTarget(mod, reportAddr);
-        const ad = advice as any;
-        r = await ad(reportTarget, args, vm);
-      }
-      if (r === undefined) continue;
-      if (!(r instanceof WritableWasmValue || r instanceof ReadOnlyWasmValue)) {
-        throw new Error(
-          `'around' advice on '${target.name}' must return a WasmValue or undefined`,
-        );
-      }
-      result = r;
+  let ran = 0;
+  for (const entry of advices) {
+    if (vm.isClosed()) return false;
+    // an advice that ran earlier may have removed this one
+    if (entry.removed) continue;
+    const { advice, reportAddr } = entry;
+    ran++;
+    let r: unknown;
+    if (isNoArgAdvice(advice)) {
+      r = await advice();
+    } else if (isVMArgAdvice(advice)) {
+      r = await advice(vm);
+    } else {
+      const reportTarget = resolveReportTarget(mod, reportAddr);
+      const ad = advice as any;
+      r = await ad(reportTarget, args, vm);
     }
-    if (vm.isClosed()) return;
-
-    assertAroundResult(target, result);
-    const kind =
-      target instanceof WASMFunction
-        ? HookAroundKind.Function
-        : HookAroundKind.Instruction;
-    await vm.completeAround(
-      hookAddr,
-      kind,
-      aroundNrArgs(target),
-      result?.toWasmValue(),
-      maxTimeoutMs,
-    );
-  } catch (e) {
-    onAdviceFailure(e);
-    return;
+    if (r === undefined) continue;
+    if (!(r instanceof WritableWasmValue || r instanceof ReadOnlyWasmValue)) {
+      throw new Error(
+        `'around' advice on '${target.name}' must return a WasmValue or undefined`,
+      );
+    }
+    result = r;
   }
-  logger.debug('Resume execution on VM after around');
-  await vm.run(maxTimeoutMs);
+  if (vm.isClosed()) return false;
+  // every advice got removed before it could run: the original instruction
+  // executes
+  if (ran === 0) return true;
+
+  assertAroundResult(target, result);
+  const kind =
+    target instanceof WASMFunction
+      ? HookAroundKind.Function
+      : HookAroundKind.Instruction;
+  await vm.completeAround(
+    hookAddr,
+    kind,
+    aroundNrArgs(target),
+    result?.toWasmValue(),
+    maxTimeoutMs,
+  );
+  return true;
 }
 
 function aroundNrArgs(target: WasmInstruction | WASMFunction): number {
