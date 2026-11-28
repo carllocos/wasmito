@@ -33,7 +33,12 @@ import { WASMFunction } from '../webassembly/wasm/wasm_function';
 import { isErrorMessage } from '../runtimes/request_msg';
 import { APIRequest, HookOnAddrSubContent } from '../runtimes';
 import { HookOnErrorSubContent } from '../runtimes/wasmito_vm/requests/hook_on_error';
-import { AdvicesRegistery } from './util/advices_registery';
+import {
+  AdviceID,
+  AdvicesRegistery,
+  GroupID,
+  HookSite,
+} from './util/advices_registery';
 
 export interface AnalysisConfig {
   name: string;
@@ -54,6 +59,7 @@ export class WasmAnalysis {
   private analysisReject: ((reason?: any) => void) | undefined;
   private userOnFinishCB: any;
   private _advices: AdvicesRegistery;
+  private deployedOnce: boolean = false;
 
   private _hookOnErrorAction:
     | InspectStateHook<HookOnErrorSubContent>
@@ -131,7 +137,7 @@ export class WasmAnalysis {
       | ((vm: WasmitoBackendVM) => Promise<void>)
       | (() => void)
       | (() => Promise<void>),
-  ): this;
+  ): AdviceID;
   before<I extends WasmInstruction>(
     instr: I | WasmAddress | WasmOpcode | WasmCode.MultipleOpcode,
     cb:
@@ -147,7 +153,7 @@ export class WasmAnalysis {
       | ((vm: WasmitoBackendVM) => Promise<void>)
       | (() => void)
       | (() => Promise<void>),
-  ): this;
+  ): AdviceID;
   before<I extends WasmInstruction>(
     instr:
       | I
@@ -157,10 +163,10 @@ export class WasmAnalysis {
       | WasmCode.Struct
       | WASMFunction,
     cb: (...args: any[]) => any,
-  ): this {
+  ): AdviceID {
     const mutate = false;
     const moment = 'before';
-    instruction<I>(
+    return instruction<I>(
       this._advices,
       moment,
       instr,
@@ -169,7 +175,6 @@ export class WasmAnalysis {
       cb,
       mutate,
     );
-    return this;
   }
 
   beforeMut(
@@ -190,7 +195,7 @@ export class WasmAnalysis {
           f: WASMFunction,
           args: WritableWasmValue[],
         ) => Promise<WritableWasmValue[]>),
-  ): this;
+  ): AdviceID;
   beforeMut<I extends WasmInstruction>(
     instr: I | WasmAddress | WasmOpcode | WasmCode.MultipleOpcode,
     cb:
@@ -206,7 +211,7 @@ export class WasmAnalysis {
         ) => Promise<WritableWasmValue[]>)
       | ((instr: I, args: WritableWasmValue[]) => WritableWasmValue[])
       | ((instr: I, args: WritableWasmValue[]) => Promise<WritableWasmValue[]>),
-  ): this;
+  ): AdviceID;
   beforeMut<I extends WasmInstruction>(
     instr:
       | I
@@ -216,10 +221,10 @@ export class WasmAnalysis {
       | WasmCode.Struct
       | WASMFunction,
     cb: (...args: any[]) => any,
-  ): this {
+  ): AdviceID {
     const mutate = true;
     const moment = 'before';
-    instruction<I>(
+    return instruction<I>(
       this._advices,
       moment,
       instr,
@@ -228,7 +233,6 @@ export class WasmAnalysis {
       cb,
       mutate,
     );
-    return this;
   }
 
   after(
@@ -253,7 +257,7 @@ export class WasmAnalysis {
       | ((vm: WasmitoBackendVM) => Promise<void>)
       | (() => void)
       | (() => Promise<void>),
-  ): this;
+  ): AdviceID;
   after<I extends WasmInstruction>(
     instr: I | WasmAddress | WasmOpcode | WasmCode.MultipleOpcode,
     cb:
@@ -273,7 +277,7 @@ export class WasmAnalysis {
       | ((vm: WasmitoBackendVM) => Promise<void>)
       | (() => void)
       | (() => Promise<void>),
-  ): this;
+  ): AdviceID;
   after<I extends WasmInstruction>(
     instr:
       | I
@@ -283,10 +287,10 @@ export class WasmAnalysis {
       | WasmCode.Struct
       | WASMFunction,
     cb: (...args: any[]) => any,
-  ): this {
+  ): AdviceID {
     const mutate = false;
     const moment = 'after';
-    instruction<I>(
+    return instruction<I>(
       this._advices,
       moment,
       instr,
@@ -295,7 +299,6 @@ export class WasmAnalysis {
       cb,
       mutate,
     );
-    return this;
   }
 
   afterMut(
@@ -319,7 +322,7 @@ export class WasmAnalysis {
           f: WASMFunction,
           result: WritableWasmValue | undefined,
         ) => Promise<WritableWasmValue | undefined>),
-  ): this;
+  ): AdviceID;
   afterMut<I extends WasmInstruction>(
     instr: I | WasmAddress | WasmOpcode | WasmCode.MultipleOpcode,
     cb:
@@ -341,7 +344,7 @@ export class WasmAnalysis {
           instr: I,
           result: WritableWasmValue | undefined,
         ) => Promise<WritableWasmValue | undefined>),
-  ): this;
+  ): AdviceID;
   afterMut<I extends WasmInstruction>(
     instr:
       | I
@@ -351,10 +354,10 @@ export class WasmAnalysis {
       | WasmCode.Struct
       | WASMFunction,
     cb: (...args: any[]) => any,
-  ): this {
+  ): AdviceID {
     const mutate = true;
     const moment = 'after';
-    instruction<I>(
+    return instruction<I>(
       this._advices,
       moment,
       instr,
@@ -363,7 +366,6 @@ export class WasmAnalysis {
       cb,
       mutate,
     );
-    return this;
   }
 
   /*
@@ -410,7 +412,7 @@ export class WasmAnalysis {
         ) => Promise<WritableWasmValue | undefined | void>)
       | (() => WritableWasmValue | undefined | void)
       | (() => Promise<WritableWasmValue | undefined | void>),
-  ): this;
+  ): AdviceID;
   around<I extends WasmInstruction>(
     instr:
       | I
@@ -445,7 +447,7 @@ export class WasmAnalysis {
         ) => Promise<WritableWasmValue | undefined | void>)
       | (() => WritableWasmValue | undefined | void)
       | (() => Promise<WritableWasmValue | undefined | void>),
-  ): this;
+  ): AdviceID;
   around<I extends WasmInstruction>(
     instr:
       | I
@@ -455,12 +457,12 @@ export class WasmAnalysis {
       | WasmCode.Struct
       | WASMFunction,
     cb: (...args: any[]) => any,
-  ): this {
+  ): AdviceID {
     // around always pauses the VM: the result has to be handed back before
     // execution can continue
     const mutate = true;
     const moment = 'around';
-    instruction<I>(
+    return instruction<I>(
       this._advices,
       moment,
       instr,
@@ -469,7 +471,6 @@ export class WasmAnalysis {
       cb,
       mutate,
     );
-    return this;
   }
 
   async close() {
@@ -684,12 +685,24 @@ export class WasmAnalysis {
     throw new Error('TODO');
   }
 
-  async deploy(): Promise<void>;
-  async deploy(timeoutMs: number): Promise<void>;
-  async deploy(deployInBulk: boolean): Promise<void>;
-  async deploy(deployInBulk: boolean, timeoutMs: number): Promise<void>;
-  async deploy(...args: any[]): Promise<void> {
-    this.onFinish(); // TODO find a way to put as last
+  /*
+   * Installs the hooks on the VM for all the advices registered since the
+   * previous call to `deploy` (or since the creation of the analysis). An
+   * advice only runs once it is deployed. `deploy` can be called again at
+   * any time (e.g. from within an advice while the analysis runs) to deploy
+   * advices registered afterwards.
+   *
+   * Returns the id of the group of advices that got deployed, which can be
+   * used to remove all of them at once (see `removeGroup`).
+   */
+  async deploy(): Promise<GroupID>;
+  async deploy(timeoutMs: number): Promise<GroupID>;
+  async deploy(deployInBulk: boolean): Promise<GroupID>;
+  async deploy(deployInBulk: boolean, timeoutMs: number): Promise<GroupID>;
+  async deploy(...args: any[]): Promise<GroupID> {
+    const firstDeploy = !this.deployedOnce;
+    this.deployedOnce = true;
+    if (firstDeploy) this.onFinish(); // TODO find a way to put as last
 
     let deployInBulk: boolean = true;
     let timeoutMs: number | undefined = undefined;
@@ -706,22 +719,21 @@ export class WasmAnalysis {
         }
         break;
     }
+    const { group, sites } = this._advices.commitPending();
+    await this.syncHooks(sites, deployInBulk, timeoutMs);
     await this.deployRequests(
-      this._advices.instructionsRequest,
-      deployInBulk,
-      timeoutMs,
-    );
-    await this.deployRequests(
-      this._advices.interruptRequests,
+      this._advices.takePendingInterruptRequests(),
       deployInBulk,
       timeoutMs,
     );
 
-    if (this._hookOnErrorAction === undefined) {
-      this.onError(this.logVMError.bind(this));
+    if (firstDeploy) {
+      if (this._hookOnErrorAction === undefined) {
+        this.onError(this.logVMError.bind(this));
+      }
+      await this.deployOnError();
     }
-
-    await this.deployOnError();
+    return group;
   }
 
   private async deployOnError() {
@@ -753,13 +765,106 @@ export class WasmAnalysis {
     this.vm.close();
   }
 
-  async remove(): Promise<void> {}
+  /*
+   * Removes the advice with id `id` (as returned by `before`, `after`,
+   * `around` and their `Mut` variants). When the advice is deployed, the VM
+   * stops intercepting the instructions that no other advice hooks.
+   * Other advices registered on the same instructions keep running.
+   *
+   * Returns false when there is no advice with that id or when it was
+   * already removed.
+   *
+   * Removing an advice from within an `around` advice on the same
+   * instruction is applied on the VM once that instruction got replaced.
+   */
+  async removeAdvice(id: AdviceID): Promise<boolean> {
+    const sites = this._advices.removeAdvice(id);
+    if (sites === undefined) return false;
+    await this.syncHooks(sites);
+    return true;
+  }
+
+  /*
+   * Removes all the advices deployed by the call to `deploy` that returned
+   * `group`. Returns false when no such group exists.
+   */
+  async removeGroup(group: GroupID): Promise<boolean> {
+    const sites = this._advices.removeGroup(group);
+    if (sites === undefined) return false;
+    await this.syncHooks(sites);
+    return true;
+  }
+
+  /*
+   * Removes every advice registered by the analysis.
+   */
+  async remove(): Promise<void> {
+    await this.syncHooks(this._advices.removeAll());
+  }
+
+  /*
+   * The ids of the advices deployed by the call to `deploy` that returned
+   * `group` (including the advices that got removed since).
+   */
+  advicesOfGroup(group: GroupID): AdviceID[] | undefined {
+    return this._advices.adviceIdsOf(group);
+  }
+
+  /*
+   * The group the advice `id` got deployed in, undefined when not yet
+   * deployed.
+   */
+  groupOf(id: AdviceID): GroupID | undefined {
+    return this._advices.groupOf(id);
+  }
+
+  isRemoved(id: AdviceID): boolean {
+    return this._advices.isRemoved(id);
+  }
+
+  /*
+   * Updates the hooks on the VM for `sites`.
+   *
+   * When called while a hit is being handled (i.e. from within an advice),
+   * the requests are sent but their acks are not awaited: the VM may not be
+   * paused and may finish the program before handling them, in which case it
+   * never acks. This is safe since the advices themselves are updated
+   * immediately, and the requests are sent before the VM gets resumed by
+   * the advice that is running.
+   */
+  private async syncHooks(
+    sites: HookSite[],
+    inBulk: boolean = true,
+    timeoutPerRequestMs?: number,
+  ): Promise<void> {
+    if (this._advices.handlingHit) {
+      this._advices
+        .syncSites(this.vm, sites, inBulk, timeoutPerRequestMs)
+        .catch((e) => {
+          if (!this.vm.isClosed()) this.onAdviceFailure(e);
+        });
+      return;
+    }
+    try {
+      await this._advices.syncSites(
+        this.vm,
+        sites,
+        inBulk,
+        timeoutPerRequestMs,
+      );
+    } catch (e) {
+      const msg = `Failed to update hooks on the VM: ${e instanceof Error ? e.message : e}`;
+      this._logger.error(msg);
+      throw new Error(msg);
+    }
+  }
 
   private async deployRequests(
     reqs: APIRequest<any>[],
     inBulk: boolean,
     timeoutPerRequestMs?: number,
   ): Promise<void> {
+    if (reqs.length === 0) return;
     await this.vm.sendRequests(reqs, inBulk, timeoutPerRequestMs);
     for (const req of reqs) {
       const response = req.responseMessage;
@@ -824,7 +929,8 @@ export class WasmAnalysis {
 
   private onFinish(): void {
     const mainFunc = this.wasm.getMainFunction();
-    this.after(mainFunc, async (vm: WasmitoBackendVM) => {
+    const internal = true; // the user cannot remove it
+    const cb = async (vm: WasmitoBackendVM) => {
       let v = undefined;
       if (this.userOnFinishCB !== undefined) v = await this.userOnFinishCB(vm);
       await vm.close();
@@ -833,7 +939,17 @@ export class WasmAnalysis {
       if (this.timeoutRun !== undefined) {
         this.timeoutRun.close();
       }
-    });
+    };
+    instruction(
+      this._advices,
+      'after',
+      mainFunc,
+      this.wasm,
+      this.maxTimeoutMs,
+      cb,
+      false,
+      internal,
+    );
   }
 }
 
