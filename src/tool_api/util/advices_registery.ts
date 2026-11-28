@@ -11,14 +11,16 @@ import {
   HookOnAddrSubContent,
   HookOnWasmAddrMoment,
   HookOnWasmAddrRequest,
+  RemoveHookOnWasmAddrRequest,
 } from '../../runtimes/wasmito_vm/requests/hook_on_wasm_addr_request';
+import { APIRequest } from '../../runtimes/request_interface';
+import { isErrorMessage } from '../../runtimes/request_msg';
 import { assertFatalHookError, SubscriptionContent } from '../../hooks/hook';
 import { WASM, WasmState } from '../../webassembly/wasm';
 import { WasmInstruction } from '../../webassembly/wasm/wasm_instruction';
 import { WasmModule } from '../../webassembly/wasm/wasm_module';
 import { WASMFunction } from '../../webassembly/wasm/wasm_function';
 import { WasmType } from '../../webassembly/wasm/opcode_type';
-import { InspectableState } from '../../runtimes/wasmito_vm/requests/inspect_request';
 import { WasmitoBackendVM } from '../../runtimes/wasmito_vm/wasmito_vm';
 import {
   ReadOnlyInterrupt,
@@ -692,5 +694,247 @@ export class AdvicesRegistery {
       `no ${moment} advices registed on addr ${addr}`,
     );
     return advices;
+  }
+
+  /*
+   * Marks all the advices registered since the last call as deployed and
+   * bundles the advices (that are not internal) into a new group.
+   * Returns the group and the sites whose hooks need to be synced with the
+   * VM.
+   */
+  commitPending(): { group: GroupID; sites: HookSite[] } {
+    const group = this.nextGroupId++;
+    const ids: AdviceID[] = [];
+    const sites = new Set<HookSite>();
+    for (const record of this.records.values()) {
+      if (record.removed || record.group !== undefined) continue;
+      for (const e of record.entries) e.deployed = true;
+      for (const s of record.sites) sites.add(s);
+      if (!record.internal) {
+        record.group = group;
+        ids.push(record.id);
+      } else {
+        // internal advices are never part of a group. Mark them such that
+        // they are not considered pending anymore.
+        record.group = 0;
+      }
+    }
+    this.groups.set(group, ids);
+    for (const moment of [
+      HookOnEventMoment.onNewEvent,
+      HookOnEventMoment.beforeEventHandled,
+      HookOnEventMoment.afterEventHandled,
+    ]) {
+      for (const a of this.interruptAdvices(moment)) a.deployed = true;
+    }
+    return { group, sites: Array.from(sites) };
+  }
+
+  /*
+   * The ids of the advices deployed in group `group`, including the ones
+   * that got removed since.
+   */
+  adviceIdsOf(group: GroupID): AdviceID[] | undefined {
+    const ids = this.groups.get(group);
+    return ids === undefined ? undefined : [...ids];
+  }
+
+  groupOf(id: AdviceID): GroupID | undefined {
+    const g = this.records.get(id)?.group;
+    return g === 0 ? undefined : g;
+  }
+
+  isRemoved(id: AdviceID): boolean {
+    return this.records.get(id)?.removed ?? true;
+  }
+
+  isUserAdvice(id: AdviceID): boolean {
+    const r = this.records.get(id);
+    return r !== undefined && !r.internal;
+  }
+
+  /*
+   * Removes the advice `id`. Returns the sites whose hooks need to be synced
+   * with the VM, or undefined when there is no (non removed) user advice
+   * with that id.
+   */
+  removeAdvice(id: AdviceID): HookSite[] | undefined {
+    const record = this.records.get(id);
+    if (record === undefined || record.removed || record.internal)
+      return undefined;
+    record.removed = true;
+    for (const e of record.entries) e.removed = true;
+    for (const site of record.sites) {
+      site.entries = site.entries.filter((e) => !e.removed);
+    }
+    return Array.from(record.sites);
+  }
+
+  removeGroup(group: GroupID): HookSite[] | undefined {
+    const ids = this.groups.get(group);
+    if (ids === undefined) return undefined;
+    const sites = new Set<HookSite>();
+    for (const id of ids) {
+      for (const s of this.removeAdvice(id) ?? []) sites.add(s);
+    }
+    return Array.from(sites);
+  }
+
+  /*
+   * Removes every advice registered by the user (deployed or not).
+   */
+  removeAll(): HookSite[] {
+    const sites = new Set<HookSite>();
+    for (const r of this.records.values()) {
+      if (r.internal) continue;
+      for (const s of this.removeAdvice(r.id) ?? []) sites.add(s);
+    }
+    return Array.from(sites);
+  }
+
+  /*
+   * Computes the requests that make the VM hooks of `sites` match the
+   * advices that are deployed. A site whose configuration does not change
+   * is left untouched. Otherwise, its hooks are removed from the VM and, if
+   * still needed, installed again with the new configuration. Sites
+   * currently handling a hit are deferred (see `releaseSite`).
+   */
+  planSync(sites: Iterable<HookSite>): HookOnWasmAddrRequest[] {
+    const reqs: HookOnWasmAddrRequest[] = [];
+    for (const site of sites) {
+      if (this.busySites.has(site.key)) {
+        this.deferredSites.add(site);
+        continue;
+      }
+      this.deferredSites.delete(site);
+      const desired = site.desiredConfig;
+      if (!sameConfig(desired, site.vm)) {
+        if (site.vm !== undefined) {
+          const remove = new RemoveHookOnWasmAddrRequest(
+            site.addr,
+            site.moment,
+          );
+          // the old requests are retired once the VM acked the removal (see
+          // `retire`), hits reported before still have to be handled
+          this.retiredBy.set(remove, site.vm.requests);
+          reqs.push(remove);
+          site.vm = undefined;
+        }
+        if (desired !== undefined) {
+          const inspect = new HookOnWasmAddrRequest(site.addr, site.moment);
+          inspect.addHook(this.inspectHook(desired.stack));
+          const requests = [inspect];
+          if (desired.pause) {
+            requests.push(
+              new HookOnWasmAddrRequest(site.addr, site.moment).addHook(
+                this.pauseHook,
+              ),
+            );
+          }
+          const deployment: SiteDeployment = {
+            ...desired,
+            seq: this.nextSeq++,
+            requests,
+          };
+          this.deploymentsByReq.set(inspect.id, deployment);
+          site.vm = deployment;
+          reqs.push(...requests);
+        }
+      }
+      if (site.vm !== undefined) {
+        for (const e of site.activeEntries()) {
+          if (e.sinceSeq === Infinity) e.sinceSeq = site.vm.seq;
+        }
+      }
+    }
+    return reqs;
+  }
+
+  /*
+   * Brings the VM hooks of `sites` in line with the deployed advices.
+   */
+  async syncSites(
+    vm: WasmitoBackendVM,
+    sites: Iterable<HookSite>,
+    inBulk: boolean = true,
+    timeoutPerRequestMs?: number,
+  ): Promise<void> {
+    const reqs = this.planSync(sites);
+    if (reqs.length === 0 || vm.isClosed()) return;
+    await vm.sendRequests(reqs, inBulk, timeoutPerRequestMs);
+    this.retire(reqs);
+    assertRequestsSucceeded(reqs);
+  }
+
+  /*
+   * Closes the subscriptions of the requests whose hooks got removed by one
+   * of the (acked) `reqs`. The VM sends its messages in order, so after the
+   * ack of a removal no hit is reported anymore for the removed hooks.
+   * Closing them earlier would make the requests manager drop hits that
+   * were reported before the removal but are not yet received.
+   */
+  private retire(reqs: HookOnWasmAddrRequest[]): void {
+    for (const req of reqs) {
+      const old = this.retiredBy.get(req);
+      if (old === undefined) continue;
+      this.retiredBy.delete(req);
+      for (const r of old) {
+        r.closeSubscription();
+        this.deploymentsByReq.delete(r.id);
+      }
+    }
+  }
+
+  /*
+   * Runs `fn` which handles a hit reported by the VM. Advices called by `fn`
+   * may remove or deploy advices (see `handlingHit`).
+   */
+  async handleHit<T>(fn: () => Promise<T>): Promise<T> {
+    this.hitDepth++;
+    try {
+      return await fn();
+    } finally {
+      this.hitDepth--;
+    }
+  }
+
+  /*
+   * Whether a hit reported by the VM is currently being handled, i.e. an
+   * advice may be running.
+   */
+  get handlingHit(): boolean {
+    return this.hitDepth > 0;
+  }
+
+  /*
+   * Marks `site` as handling a hit: changes to its hooks get deferred until
+   * `releaseSite` gets called.
+   */
+  occupySite(site: HookSite): void {
+    this.busySites.add(site.key);
+  }
+
+  /*
+   * Ends the handling of a hit of `site` and applies the changes to the
+   * hooks of the sites that got deferred meanwhile.
+   */
+  async releaseSite(site: HookSite, vm: WasmitoBackendVM): Promise<void> {
+    this.busySites.delete(site.key);
+    const deferred = Array.from(this.deferredSites).filter(
+      (s) => !this.busySites.has(s.key),
+    );
+    if (deferred.length === 0) return;
+    await this.syncSites(vm, deferred);
+  }
+}
+
+export function assertRequestsSucceeded(reqs: APIRequest<any>[]): void {
+  for (const req of reqs) {
+    const response = req.responseMessage;
+    if (isErrorMessage(response)) {
+      throw new Error(
+        `Request '${req.description()}' failed. Reason: ${response.error_msg} (error code ${response.error_code})`,
+      );
+    }
   }
 }
